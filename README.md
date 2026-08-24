@@ -51,36 +51,6 @@ app/src/main/
 
 ---
 
-## 构建步骤
-
-### 1. 拉取 llama.cpp 子模块
-
-原生推理依赖 `llama.cpp` 源码，必须先把子模块拉下来：
-
-```bash
-git submodule update --init --recursive
-```
-
-如果你没有用 git，也可以手动下载：
-
-```bash
-git clone https://github.com/ggerganov/llama.cpp app/src/main/cpp/llama.cpp
-```
-
-> ⚠️ **版本敏感**：`llama_bridge.cpp` 已适配 llama.cpp master（2026-08，含 `llama_vocab` 解耦 API）：`llama_tokenize`/`llama_token_to_piece` 使用 `llama_vocab*` 参数、`llama_batch` 手动填充（新版移除了 `llama_batch_add/clear`）、`llama_memory_clear` 替代 `llama_kv_cache_clear`、`LLAMA_LOAD_MODE_MMAP` 替代 `use_mmap`。如遇编译报错，通常是 llama.cpp API 再次微调，按报错改对应函数签名即可。
-
-### 2. 用 Android Studio 打开项目
-
-直接用 Android Studio 打开本目录，它会自动：
-- 生成 Gradle Wrapper（首次打开会提示，或手动执行 `gradle wrapper`）
-- 下载 NDK/CMake 依赖
-
-### 3. 编译运行
-
-连接手机 → Run。
-
-> 第一次编译会交叉编译整个 llama.cpp，耗时较长（几分钟到十几分钟，取决于机器）。
-
 ## 验证状态（2026-08 模拟器实测）
 
 已在本地 x86_64 模拟器（AVD `dsh-test`, Android 8.1）完成端到端验证：
@@ -106,16 +76,6 @@ git clone https://github.com/ggerganov/llama.cpp app/src/main/cpp/llama.cpp
 | SSE 流式 | ✅ 流式响应保持 keep-alive（非流式 close），第三方客户端 EventSource 可正常流式解码（修复 `data: [DONE]` 被当 JSON 解析的问题） |
 
 > 注：`app/build.gradle.kts` 的 debug 构建含 `x86_64`（本地模拟器测试用）；**release 构建只含 `arm64-v8a`**（分享给真机用户）。
-
-## 发布说明（分享给别人）
-
-- **分享用 Release 版**：`app/build/outputs/apk/release/app-release.apk`（arm64-only，约 63MB，正式签名）
-- **签名文件**：项目根目录 `release.keystore`（别名 `aibendi`，密码 `xingbushu2026`）——**请妥善备份**，以后更新版本必须用同一签名，否则用户无法覆盖安装
-- Release 构建：`gradle :app:assembleRelease`（需设置 VULKAN_SDK 和 llvm-mingw PATH，见下）
-- 桌面已有：`AiBendi-0.2.0-release.apk`（分享用）、`AiBendi-debug.apk`（测试用）
-
-
----
 
 ## 使用说明
 
