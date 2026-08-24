@@ -1,0 +1,23 @@
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+app/build/
+app/.cxx/
+app/src/main/cpp/llama.cpp/
+*.apk
+*.aab
+*.keystore
+!**/src/debug/AndroidManifest.xml
+
+# 构建工具/交接文档/日志（不上传）
+.tools/
+.kotlin/
+*.log
+HANDOVER.md
