@@ -1,5 +1,7 @@
 # AI 本地部署（StarDeploy）
 
+**下载安装包 → [dshaa.xin/projects/stardeploy.html](https://dshaa.xin/projects/stardeploy.html)**
+
 一个安卓 App：**一键在手机上本地部署大模型**，并暴露一个 **OpenAI 兼容的 HTTP API**（地址 + 密钥），让任何支持 OpenAI 格式的软件（桌面客户端、脚本、其它 App、网页 UI 等）都能像调用普通 API 一样调用它。
 
 > 核心思路：手机本地跑 `llama.cpp` 推理 GGUF 模型，App 内嵌一个轻量 HTTP 服务，提供 `/v1/chat/completions` 等标准接口。
