@@ -21,3 +21,13 @@ app/src/main/cpp/llama.cpp/
 .kotlin/
 *.log
 HANDOVER.md
+
+# 本地构建产物
+tlink/
+*.o
+native_build.log
+link.log
+bridge.log
+bridge.o
+nm.txt
+undef.txt

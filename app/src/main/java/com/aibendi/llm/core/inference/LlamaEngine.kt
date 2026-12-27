@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.aibendi.llm.core.log.LogSink
 
 /** Incremental token -> text assembler that handles both byte-BPE (leading
  *  space) and SentencePiece (▁) vocab conventions. */
@@ -48,18 +49,23 @@ class LlamaEngine {
 
     fun load(modelPath: String, cfg: LoadConfig): Result<Unit> {
         if (isLoaded) unload()
+        LogSink.i("LlamaEngine", "load: path=$modelPath ctx=${cfg.nCtx} gpu=${cfg.nGpuLayers} threads=${cfg.nThreads} batch=${cfg.nBatch}")
+        val t0 = System.currentTimeMillis()
         val h = LlamaBridge.load(modelPath, cfg.nCtx, cfg.nGpuLayers, cfg.nThreads, cfg.nBatch)
         if (h == 0L) {
+            LogSink.e("LlamaEngine", "模型加载失败 path=$modelPath")
             return Result.failure(InferenceException("模型加载失败，请确认是有效的 GGUF 文件且内存足够"))
         }
         handle = h
         chatTemplate = LlamaBridge.getChatTemplate(h)
         isLoaded = true
+        LogSink.i("LlamaEngine", "模型加载成功 耗时=${System.currentTimeMillis() - t0}ms ctx=${LlamaBridge.contextLength(h)}")
         return Result.success(Unit)
     }
 
     fun unload() {
         if (handle != 0L) {
+            LogSink.i("LlamaEngine", "unload")
             LlamaBridge.unload(handle)
             handle = 0
         }
@@ -95,9 +101,15 @@ class LlamaEngine {
             if (!isLoaded) throw InferenceException("未加载模型")
             if (prompt.isEmpty()) return@withContext ""
 
+            val t0 = System.currentTimeMillis()
             val tokens = LlamaBridge.tokenize(handle, prompt)
-            if (tokens.isEmpty()) return@withContext ""
+            LogSink.i("LlamaEngine", "generate: prompt_tokens=${tokens.size} maxTokens=${cfg.maxTokens} temp=${cfg.temperature}")
+            if (tokens.isEmpty()) {
+                LogSink.w("LlamaEngine", "tokenize 结果为空")
+                return@withContext ""
+            }
             if (LlamaBridge.eval(handle, tokens) != 0) {
+                LogSink.e("LlamaEngine", "eval(prompt) 失败")
                 throw InferenceException("推理失败：KV cache 解码出错")
             }
 
@@ -121,7 +133,10 @@ class LlamaEngine {
                 if (LlamaBridge.eval(handle, intArrayOf(token)) != 0) break
                 count++
             }
-            detok.text()
+            val out = detok.text()
+            LogSink.i("LlamaEngine",
+                "generate 完成: out_tokens=$count 耗时=${System.currentTimeMillis() - t0}ms 字符数=${out.length}")
+            out
         }
     }
 }

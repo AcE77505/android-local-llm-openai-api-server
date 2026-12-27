@@ -26,34 +26,36 @@ android {
             cmake {
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
-                    "-DCMAKE_BUILD_TYPE=Release",
-                    "-DGGML_VULKAN=ON",
-                    "-DCMAKE_PREFIX_PATH=${projectDir.parent}/.tools/spv-install".replace('\\', '/'),
-                    "-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH",
-                    "-DCMAKE_MAKE_PROGRAM=C:/Android/cmake/3.22.1/bin/ninja.exe",
-                    "-DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=${projectDir.parent}/.tools/host-gcc-toolchain.cmake".replace('\\', '/')
+                    "-DCMAKE_BUILD_TYPE=Release"
                 )
             }
         }
     }
 
+    // 上游仓库未提交 release.keystore（.gitignore 屏蔽了 *.keystore）。
+    // 规则：keystore 存在则用上游签名，不存在则产出未签名 APK。
+    val ksFile = file("../release.keystore")
     signingConfigs {
-        create("release") {
-            storeFile = file("../release.keystore")
-            storePassword = "xingbushu2026"
-            keyAlias = "aibendi"
-            keyPassword = "xingbushu2026"
+        if (ksFile.exists()) {
+            create("release") {
+                storeFile = ksFile
+                storePassword = System.getenv("RELEASE_STORE_PASSWORD") ?: "xingbushu2026"
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: "aibendi"
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: "xingbushu2026"
+            }
         }
     }
 
     buildTypes {
         debug {
-            // Keep x86_64 only in debug builds for the local emulator.
-            ndk { abiFilters += listOf("x86_64") }
+            // 上游原本给 debug 加 x86_64 用于模拟器；我们的引擎只针对真机 arm64，
+            // 且 CI 里编 x86_64 会显著拖慢构建，故不保留。
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            if (ksFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
