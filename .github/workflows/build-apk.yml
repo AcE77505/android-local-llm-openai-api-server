@@ -57,8 +57,15 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', '**/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
 
+      # 上游仓库只提交了 gradle/wrapper/gradle-wrapper.properties，
+      # 缺少 gradlew 与 gradle-wrapper.jar，这里用官方 action 提供系统 gradle 兜底。
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
       - name: Make gradlew executable
-        run: chmod +x ./gradlew
+        run: chmod +x ./gradlew && ls -l gradlew
 
       # ------------------------------------------------------------------
       # 签名策略（按需求：上游有签名就签，没有就保持未签名）
