@@ -5,7 +5,7 @@ package com.aibendi.llm.core.inference
  */
 data class ChatMessage(val role: String, val content: String)
 
-enum class ChatTemplateKind { CHATML, LLAMA3, GEMMA, PHI, MISTRAL, ALPACA }
+enum class ChatTemplateKind { CHATML, LLAMA3, GEMMA, PHI, MISTRAL, ALPACA, HUNYUAN }
 
 /**
  * Applies the correct chat template so the model "knows" it is in a chat and
@@ -20,6 +20,9 @@ object ChatTemplate {
     fun detect(embeddedTemplate: String?, modelName: String): ChatTemplateKind {
         val t = embeddedTemplate.orEmpty()
         return when {
+            // Hy-MT2 / Hunyuan：模板里用 <｜hy_User｜> / <｜hy_Assistant｜>
+            t.contains("hy_User") || t.contains("hy_Assistant") ||
+                    t.contains("hy_begin") -> ChatTemplateKind.HUNYUAN
             t.contains("<|start_header_id|>") || t.contains("<|eot_id|>") -> ChatTemplateKind.LLAMA3
             t.contains("<start_of_turn>") -> ChatTemplateKind.GEMMA
             t.contains("<|im_start|>") -> ChatTemplateKind.CHATML
@@ -33,6 +36,7 @@ object ChatTemplate {
     private fun detectFromName(name: String): ChatTemplateKind {
         val n = name.lowercase()
         return when {
+            n.contains("hy-mt") || n.contains("hunyuan") || n.contains("hymt") -> ChatTemplateKind.HUNYUAN
             n.contains("llama-3") || n.contains("llama3") || n.contains("llama-3.1") -> ChatTemplateKind.LLAMA3
             n.contains("gemma") -> ChatTemplateKind.GEMMA
             n.contains("phi-3") || n.contains("phi3") || n.contains("phi-4") || n.contains("phi4") -> ChatTemplateKind.PHI
@@ -55,6 +59,7 @@ object ChatTemplate {
             ChatTemplateKind.PHI -> renderPhi(sys, turns)
             ChatTemplateKind.MISTRAL -> renderMistral(sys, turns)
             ChatTemplateKind.ALPACA -> renderAlpaca(sys, turns)
+            ChatTemplateKind.HUNYUAN -> renderHunyuan(sys, turns)
         }
     }
 
@@ -119,6 +124,37 @@ object ChatTemplate {
             if (!sys.isNullOrBlank()) sb.append(sys).append("\n\n")
             sb.append(m.content).append(" [/INST]")
         }
+        return sb.toString()
+    }
+
+    /**
+     * Hy-MT2 / Hunyuan 模板（严格照 GGUF 里 tokenizer.chat_template 的语义）：
+     *
+     *   <｜hy_begin▁of▁sentence｜>
+     *   [<system><｜hy_place▁holder▁no▁3｜>]              // 仅当有 system
+     *   <｜hy_User｜>{user content}
+     *   <｜hy_Assistant｜>{assistant content}<｜hy_place▁holder▁no▁2｜>
+     *   ...
+     *   <｜hy_Assistant｜>                              // generation prompt
+     *
+     * 这些 <｜hy_xxx｜> 必须作为特殊 token 被分词器整体识别。否则会被 BPE
+     * 拆成普通碎片，模型无法识别对话结构，表现为收到 prompt 却立刻输出
+     * eos（completion_tokens=0）。
+     */
+    private fun renderHunyuan(sys: String?, turns: List<ChatMessage>): String {
+        val sb = StringBuilder()
+        sb.append("<｜hy_begin▁of▁sentence｜>")
+        if (!sys.isNullOrBlank()) {
+            sb.append(sys).append("<｜hy_place▁holder▁no▁3｜>")
+        }
+        for (m in turns) {
+            when (m.role) {
+                "user" -> sb.append("<｜hy_User｜>").append(m.content)
+                "assistant" -> sb.append("<｜hy_Assistant｜>").append(m.content)
+                    .append("<｜hy_place▁holder▁no▁2｜>")
+            }
+        }
+        sb.append("<｜hy_Assistant｜>")
         return sb.toString()
     }
 
