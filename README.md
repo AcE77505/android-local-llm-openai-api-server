@@ -1,5 +1,11 @@
 # AI 本地部署（StarDeploy）
 
+> **本仓库说明**：这是 [woaiys3/android-local-llm-openai-api-server](https://github.com/woaiys3/android-local-llm-openai-api-server) 的二次开发版本。
+> 推理引擎已从 `llama.cpp` 换为自研的 **hymt2**（纯 C，零依赖），以支持 **Hy-MT2-1.8B-1.25bit** 的 `STQ1_0` 三值量化
+> （该量化内核在 llama.cpp [PR #22836](https://github.com/ggml-org/llama.cpp/pull/22836)，至今未合并）。
+> 同时新增日志落盘（`files/logs/app.log`）。发布产物为**未签名** APK（上游未提交 keystore）。
+> 构建由 `.github/workflows/build-apk.yml` 自动完成。
+
 **下载安装包 → [dshaa.xin/projects/stardeploy.html](https://dshaa.xin/projects/stardeploy.html)**
 
 一个安卓 App：**一键在手机上本地部署大模型**，并暴露一个 **OpenAI 兼容的 HTTP API**（地址 + 密钥），让任何支持 OpenAI 格式的软件（桌面客户端、脚本、其它 App、网页 UI 等）都能像调用普通 API 一样调用它。
