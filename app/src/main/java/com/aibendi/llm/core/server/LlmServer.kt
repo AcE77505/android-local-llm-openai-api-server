@@ -440,10 +440,30 @@ class LlmServer(
             null
         }
 
+    /**
+     * 读取请求体。
+     *
+     * 不用 NanoHTTPD 的 parseBody()：它用 ContentType.getEncoding() 解 body，
+     * 而请求头没写 charset 时 getEncoding() 会退回 US-ASCII，所有非 ASCII 字节
+     * 都被替换成 U+FFFD（不可逆）——实测同样的中文请求，转义写法 prompt_tokens=11，
+     * 原始 UTF-8 写法 prompt_tokens=17 且输出变乱。
+     *
+     * 这里直接从会话流里读原始字节，按 UTF-8 解码（等价于给 Content-Type
+     * 补上 charset=utf-8，但不要求客户端写）。
+     */
     private fun readBody(session: IHTTPSession): String {
-        val files = HashMap<String, String>()
-        session.parseBody(files)
-        return files["postData"] ?: ""
+        val len = session.headers["content-length"]?.trim()?.toIntOrNull() ?: 0
+        if (len <= 0) return ""
+        val buf = ByteArray(len)
+        var off = 0
+        val ins = session.inputStream
+        while (off < len) {
+            val r = try { ins.read(buf, off, len - off) } catch (_: Exception) { -1 }
+            if (r <= 0) break
+            off += r
+        }
+        // 与原实现一致：去掉首尾空白（JSON 自身对空白不敏感）
+        return String(buf, 0, off, Charsets.UTF_8).trim()
     }
 
     private fun hitStop(full: String, stops: List<String>): Boolean =

@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import com.aibendi.llm.R
 import com.aibendi.llm.core.model.ModelInfo
 import com.aibendi.llm.core.model.PresetModel
+import com.aibendi.llm.core.service.OverlayKeepAlive
 import com.aibendi.llm.core.service.ServerState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -150,6 +151,7 @@ fun MainScreen(viewModel: MainViewModel) {
                     onGpuChange = viewModel::setGpuEnabled,
                 )
             }
+            item { OverlayCard() }
             item {
                 ModelsCard(
                     models = models,
@@ -274,6 +276,35 @@ private fun NetworkCard(
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+@Composable
+private fun OverlayCard() {
+    val context = LocalContext.current
+    // 从系统设置页返回后会重新绘制，这里直接读当前授权状态
+    val granted = OverlayKeepAlive.canDrawOverlays(context)
+    SectionCard("后台全核（悬浮窗保活）") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (granted) "悬浮窗权限：已授权" else "悬浮窗权限：未授权",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "服务运行时挂一个 1x1 的透明悬浮窗，让系统把本进程留在前台 cpuset，" +
+                        "后台时也能使用全部 CPU 核心。授权后重新启动服务生效。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (!granted) {
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { OverlayKeepAlive.requestPermission(context) }) {
+                    Text("去授权")
+                }
+            }
+        }
     }
 }
 

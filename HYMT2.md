@@ -145,6 +145,40 @@ decode 从 31.7 tok/s 掉到 0.25 tok/s）。
 
 数值一致性：全核与 2 核下 logits 均与改前逐元素相同（0 差异）。
 
+### 8. 后台全核：1x1 悬浮窗保活 + UTF-8 请求体修复
+
+**悬浮窗保活**（移植自 `oopnv70-lab/FloatingWindowDemo` 的
+`FloatingWindowService` / `OverlayPermission`，去掉拖动/点击/关闭按钮）
+
+本机实测：`bin.mt.plus` 带一个可见的 `TYPE_APPLICATION_OVERLAY` 窗口、
+两个 Activity 窗口都 `isVisible=false`、它也不是前台焦点，但
+`schedGroup=2` → `cpuset/foreground`（0-7）；而 `com.aibendi.llm` 只有
+前台服务（`schedGroup=0` → `/background` 0-1）。两者 `oom=200`、
+`curProcState=5` 完全一致，唯一差别就是 `hasOverlayUi=true`。
+
+改动：
+
+| 文件 | 内容 |
+|---|---|
+| `AndroidManifest.xml` | 加 `SYSTEM_ALERT_WINDOW` 权限 |
+| `core/service/OverlayKeepAlive.kt`（新） | 1x1 透明窗口：`TYPE_APPLICATION_OVERLAY`（API 26+）/`TYPE_PHONE` 回退；`FLAG_NOT_FOCUSABLE or FLAG_NOT_TOUCHABLE or FLAG_LAYOUT_NO_LIMITS`；`addView` 失败兜底；`canDrawOverlays` / `requestPermission` |
+| `core/service/LlmForegroundService.kt` | `startServer()` 里 `OverlayKeepAlive.show()`，`stopServer()`/`onDestroy()` 里 `hide()` |
+| `ui/MainScreen.kt` | 新增「后台全核（悬浮窗保活）」卡片，未授权时给「去授权」按钮跳系统设置 |
+
+注意：`SYSTEM_ALERT_WINDOW` 必须用户手动授权（系统设置 → 显示在其他应用上层），
+且这是本机/华为 ROM 的实测结论，不是 AOSP 保证（AOSP 中 overlay 只给
+`SCHED_GROUP_DEFAULT`）。
+
+**UTF-8 请求体修复**（`LlmServer.readBody`）
+
+NanoHTTPD 2.3.1 的 `parseBody()` 用 `ContentType.getEncoding()` 解码 body：
+`Content-Type` 没带 `charset=` 时它退到 **US-ASCII**，非 ASCII 字节被替换成
+U+FFFD（不可逆）。实测同一句中文：`json.dumps`（`\uXXXX` 转义）`prompt_tokens=11`
+且译文正确；原始 UTF-8 `prompt_tokens=17` 且输出乱掉。
+
+改为直接从 `session.inputStream` 读 `content-length` 个原始字节、按 UTF-8 解码
+（等价于给 Content-Type 补 `charset=utf-8`，但不要求客户端写）。
+
 ## 没做什么 / 未验证
 
 ### 未实现

@@ -54,6 +54,9 @@ class LlmForegroundService : Service() {
 
     private fun startServer() {
         startForeground(NOTIF_ID, buildNotification("正在启动…"))
+        // 1x1 保活悬浮窗：让本进程在后台也留在 foreground cpuset（拿全核）。
+        // 没有悬浮窗权限时 show() 返回 false，不影响服务本身。
+        OverlayKeepAlive.show(applicationContext)
         if (startJob?.isActive == true) return
 
         startJob = scope.launch {
@@ -105,6 +108,7 @@ class LlmForegroundService : Service() {
         server = null
         engine.unload()
         ServerStateHolder.reset()
+        OverlayKeepAlive.hide(applicationContext)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -114,6 +118,7 @@ class LlmForegroundService : Service() {
         server?.stop()
         server = null
         engine.unload()
+        OverlayKeepAlive.hide(applicationContext)
         scope.cancel()
         super.onDestroy()
     }
