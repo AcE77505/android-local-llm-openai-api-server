@@ -28,6 +28,20 @@ typedef struct {
 /* 探测一次（结果缓存） */
 const cpu_info *cpuinfo_get(void);
 
+/* 当前进程**此刻**被允许使用的 CPU 数（读 sched_getaffinity）。
+ *
+ * 为什么不能用 sysconf(_SC_NPROCESSORS_ONLN) 或 Java 的
+ * availableProcessors()：Android 会根据进程状态把它在 cpuset 组之间
+ * 搬来搬去（前台 top-app / 后台 background 的核数不同），而这两个接口
+ * 报的是系统总核数（本机恒为 8），与实际可用的核不一致。
+ *
+ * 返回 0 表示读取失败（调用方应退回原线程数）。
+ */
+int cpu_allowed_count(void);
+
+/* 把当前允许的核列表写进 buf（形如 "0-1"），返回长度；失败返回 0 */
+int cpu_allowed_list(char *buf, int cap);
+
 /* 打印摘要（调试用） */
 void cpuinfo_dump(const cpu_info *ci);
 

@@ -1,10 +1,12 @@
 /* cpuinfo.c — CPU 拓扑探测实现 */
+#define _GNU_SOURCE
 #include "cpuinfo.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sched.h>
 
 static cpu_info g_ci;
 static int g_ready = 0;
@@ -102,4 +104,45 @@ void cpuinfo_dump(const cpu_info *ci) {
     for (int i = 0; i < ci->n_cores && i < 16; i++)
         fprintf(stderr, " %llu", (unsigned long long)ci->freq_khz[i]);
     fprintf(stderr, "\n");
+}
+
+
+/* ---------- 当前允许的 CPU（随 cpuset 变化） ---------- */
+
+int cpu_allowed_count(void) {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) return 0;
+    int n = 0;
+    for (int i = 0; i < CPU_SETSIZE; i++) if (CPU_ISSET(i, &set)) n++;
+    return n;
+#else
+    return 0;
+#endif
+}
+
+int cpu_allowed_list(char *buf, int cap) {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) return 0;
+    int n = 0, i = 0;
+    buf[0] = '\0';
+    while (i < CPU_SETSIZE) {
+        if (!CPU_ISSET(i, &set)) { i++; continue; }
+        int j = i;
+        while (j + 1 < CPU_SETSIZE && CPU_ISSET(j + 1, &set)) j++;
+        int w;
+        if (j == i) w = snprintf(buf + n, (size_t)(cap - n), i ? ",%d" : "%d", i);
+        else        w = snprintf(buf + n, (size_t)(cap - n), i ? ",%d-%d" : "%d-%d", i, j);
+        if (w <= 0 || n + w >= cap) break;
+        n += w;
+        i = j + 1;
+    }
+    return n;
+#else
+    (void)buf; (void)cap;
+    return 0;
+#endif
 }

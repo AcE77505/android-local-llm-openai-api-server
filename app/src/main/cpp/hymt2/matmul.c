@@ -12,6 +12,7 @@
 #include "cpuinfo.h"
 #include "isa.h"
 #include "stq_i8mm.h"
+#include "q6k_neon.h"
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -76,6 +77,32 @@ void dequant_row(const void *src, uint32_t type, float *out, uint64_t n_per_row)
     }
 }
 
+/* fp32 点积（NEON）。4 路累加减少依赖链。 */
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+static float dot_f32_neon(const float *a, const float *b, uint64_t n) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    uint64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = vmlaq_f32(s0, vld1q_f32(a + i +  0), vld1q_f32(b + i +  0));
+        s1 = vmlaq_f32(s1, vld1q_f32(a + i +  4), vld1q_f32(b + i +  4));
+        s2 = vmlaq_f32(s2, vld1q_f32(a + i +  8), vld1q_f32(b + i +  8));
+        s3 = vmlaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+    }
+    for (; i + 4 <= n; i += 4)
+        s0 = vmlaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+    float acc = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    for (; i < n; i++) acc += a[i] * b[i];
+    return acc;
+}
+#else
+static float dot_f32_neon(const float *a, const float *b, uint64_t n) {
+    float acc = 0.0f;
+    for (uint64_t i = 0; i < n; i++) acc += a[i] * b[i];
+    return acc;
+}
+#endif
+
 /* ---------- 多线程 ---------- */
 typedef struct {
     const uint8_t *base;
@@ -102,30 +129,73 @@ static void *mv_worker(void *arg) {
     }
     float *row = (float *)malloc(sizeof(float) * jb->n_in);
     if (!row) return NULL;
+    /* Q6_K：用 NEON 反量化，再 NEON 点积；其余类型走通用路径 */
+    const int use_q6k_neon = (jb->type == GGML_TYPE_Q6_K && q6k_neon_available());
     for (uint64_t j = jb->j0; j < jb->j1; j++) {
-        dequant_row(jb->base + (size_t)j * jb->row_bytes, jb->type, row, jb->n_in);
-        float acc = 0.0f;
-        const float *xp = jb->x;
-        for (uint64_t i = 0; i < jb->n_in; i++) acc += row[i] * xp[i];
-        jb->y[j] = acc;
+        const void *src = jb->base + (size_t)j * jb->row_bytes;
+        if (use_q6k_neon) {
+            q6k_dequant_row_neon(row, src, jb->n_in);
+            jb->y[j] = dot_f32_neon(row, jb->x, jb->n_in);
+        } else {
+            dequant_row(src, jb->type, row, jb->n_in);
+            float acc = 0.0f;
+            const float *xp = jb->x;
+            for (uint64_t i = 0; i < jb->n_in; i++) acc += row[i] * xp[i];
+            jb->y[j] = acc;
+        }
     }
     free(row);
     return NULL;
 }
 
+/* 用户/配置要求的线程数（0 = 用拓扑推荐值） */
+static int g_req_threads = 0;
+/* 拓扑推荐值，单独存一份：不能被“按 allowed 封顶”的结果覆盖，
+ * 否则从后台回到前台后线程数永远回不去了。 */
+static int g_rec_threads = 0;
+
 int matvec_nthreads(void) {
     if (g_nthreads <= 0) {
-        /* 用 cpuinfo 的拓扑感知建议值：
-         * 避免 llama.cpp #21763 里 MediaTek 大小核架构
-         * "线程数超过大核数 -> 性能崩坏 100 倍" 的坑 */
-        const cpu_info *ci = cpuinfo_get();
-        g_nthreads = ci->recommended_threads;
-        if (g_nthreads < 1) g_nthreads = 1;
-        if (g_nthreads > 16) g_nthreads = 16;
+        if (g_rec_threads <= 0) {
+            /* 用 cpuinfo 的拓扑感知建议值：
+             * 避免 llama.cpp #21763 里 MediaTek 大小核架构
+             * "线程数超过大核数 -> 性能崩坏 100 倍" 的坑 */
+            const cpu_info *ci = cpuinfo_get();
+            g_rec_threads = ci->recommended_threads;
+            if (g_rec_threads < 1) g_rec_threads = 1;
+            if (g_rec_threads > 16) g_rec_threads = 16;
+        }
+        g_nthreads = g_rec_threads;
     }
     return g_nthreads;
 }
-void matvec_set_nthreads(int n) { g_nthreads = n < 1 ? 1 : n; }
+
+void matvec_set_nthreads(int n) { g_nthreads = n < 1 ? 1 : n; g_req_threads = n; }
+
+/* Android 会按进程状态把 App 在 cpuset 组之间搬（前台/后台可用核不同），
+ * 而在后台时可用核通常更少。线程数一旦超过允许的核数，所有线程会在
+ * 屏障上互相等待，性能崩坏（见 ggtts #236、fanakai/den #27：
+ * 6/8 线程在 4 核可用时 decode 从 31.7 掉到 0.25 tok/s）。
+ *
+ * 每次前向之前调用：按“此刻”允许的核数把线程数封顶。
+ * 返回生效的线程数。 */
+int matvec_refresh_threads(void) {
+    int want = g_req_threads;
+    if (want <= 0) {
+        if (g_rec_threads <= 0) matvec_nthreads();  /* 触发一次计算并缓存推荐值 */
+        want = g_rec_threads;
+    }
+    if (want <= 0) want = 1;
+    int allowed = cpu_allowed_count();
+    int eff = want;
+    if (allowed > 0 && eff > allowed) eff = allowed;
+    if (eff < 1) eff = 1;
+    if (eff > 16) eff = 16;
+    g_nthreads = eff;
+    return eff;
+}
+
+int matvec_requested_threads(void) { return g_req_threads; }
 
 void matvec(const void *w, uint32_t type, const float *x, float *y,
             uint64_t n_in, uint64_t n_out) {
@@ -158,11 +228,18 @@ void matvec(const void *w, uint32_t type, const float *x, float *y,
         } else {
             float *row = (float *)malloc(sizeof(float) * n_in);
             if (row) {
+                const int q6k = (type == GGML_TYPE_Q6_K && q6k_neon_available());
                 for (uint64_t j = 0; j < n_out; j++) {
-                    dequant_row(base + (size_t)j * row_bytes, type, row, n_in);
-                    float acc = 0.0f;
-                    for (uint64_t i = 0; i < n_in; i++) acc += row[i] * x[i];
-                    y[j] = acc;
+                    const void *src = base + (size_t)j * row_bytes;
+                    if (q6k) {
+                        q6k_dequant_row_neon(row, src, n_in);
+                        y[j] = dot_f32_neon(row, x, n_in);
+                    } else {
+                        dequant_row(src, type, row, n_in);
+                        float acc = 0.0f;
+                        for (uint64_t i = 0; i < n_in; i++) acc += row[i] * x[i];
+                        y[j] = acc;
+                    }
                 }
                 free(row);
             }
@@ -215,12 +292,20 @@ static void mm_do_rows(mm_job *jb) {
     float *row = (float *)malloc(sizeof(float) * jb->n_in);
     if (!row) return;
     const int ntok = jb->n_tok;
+    const int q6k = (jb->type == GGML_TYPE_Q6_K && q6k_neon_available());
     for (uint64_t j = jb->j0; j < jb->j1; j++) {
-        dequant_row(jb->base + (size_t)j * jb->row_bytes, jb->type, row, jb->n_in);
+        const void *src = jb->base + (size_t)j * jb->row_bytes;
+        if (q6k) q6k_dequant_row_neon(row, src, jb->n_in);
+        else     dequant_row(src, jb->type, row, jb->n_in);
         for (int t = 0; t < ntok; t++) {
             const float *xp = jb->x + (size_t)t * jb->n_in;
-            float acc = 0.0f;
-            for (uint64_t i = 0; i < jb->n_in; i++) acc += row[i] * xp[i];
+            float acc;
+            if (q6k) {
+                acc = dot_f32_neon(row, xp, jb->n_in);
+            } else {
+                acc = 0.0f;
+                for (uint64_t i = 0; i < jb->n_in; i++) acc += row[i] * xp[i];
+            }
             jb->y[(size_t)t * jb->n_out + j] = acc;
         }
     }

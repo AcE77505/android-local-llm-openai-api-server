@@ -24,6 +24,7 @@ set(HYMT2_SOURCES
     ${HYMT2_DIR}/stq_neon.c
     ${HYMT2_DIR}/stq_i8mm.c
     ${HYMT2_DIR}/q8k_neon.c
+    ${HYMT2_DIR}/q6k_neon.c
     ${HYMT2_DIR}/ops.c
     ${HYMT2_DIR}/matmul.c
     ${HYMT2_DIR}/model.c

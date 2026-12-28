@@ -182,8 +182,14 @@ Java_com_aibendi_llm_core_inference_LlamaBridge_load(
         delete s; return 0;
     }
 
-    LOGI("model loaded: layers=%d embd=%d vocab=%d ctx=%d threads=%d",
-         s->m.n_layer, s->m.n_embd, s->m.n_vocab, s->m.n_ctx, matvec_nthreads());
+    {
+        char al[64] = "";
+        cpu_allowed_list(al, (int)sizeof(al));
+        LOGI("model loaded: layers=%d embd=%d vocab=%d ctx=%d threads=%d "
+             "allowed_cpus=%d [%s]",
+             s->m.n_layer, s->m.n_embd, s->m.n_vocab, s->m.n_ctx, matvec_nthreads(),
+             cpu_allowed_count(), al);
+    }
     return reinterpret_cast<jlong>(s);
 }
 

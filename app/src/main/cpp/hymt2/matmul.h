@@ -34,3 +34,10 @@ void matmul_batch(const void *w, uint32_t type, const float *x, float *y,
 /* 线程数控制 */
 int  matvec_nthreads(void);
 void matvec_set_nthreads(int n);
+
+/* 按“此刻进程被允许使用的核数”重新封顶线程数（Android 会在前后台
+ * 之间切换 cpuset，可用核数会变）。每次前向之前调用。 */
+int  matvec_refresh_threads(void);
+
+/* 配置要求的线程数（0 表示未指定） */
+int  matvec_requested_threads(void);

@@ -91,8 +91,59 @@
 （max abs diff = 0）；增量生成 8 步的 KV cache 路径同样 966544 个值全部相同。
 生成阶段（单 token 步进）速度未退化（约 590 ms/step，与改前持平）。
 
-**仍未做**：注意力仍是逐 token 的标量循环；`lm_head` 的 Q6_K 仍是标量反量化
-（单次约 200 ms，已是当前 prefill 中占比最大的一项）。
+**仍未做**：注意力仍是逐 token 的标量循环（试过向量化，无收益且改变累加顺序，见「6b」）；
+`lm_head` 的 Q6_K 已改 NEON，见「6b」。
+
+### 6b. Q6_K NEON 反量化（lm_head 提速）
+
+`lm_head` 复用 `token_embd`（Q6_K，193.6 MB，120818 行 × 2048），每次生成
+都要把整张表过一遍。原来走的是标量 `dequant_q6k_row` + 标量点积，单次约
+200 ms，是生成阶段（单 token 步进）最大的单项开销。
+
+改动：新增 `q6k_neon.c/.h`（`q6k_dequant_row_neon`），`matvec` 的 Q6_K 路径
+改用 NEON 解包 + NEON 点积。
+
+实测（全核）：`lm_head` 单次 **212.6 → 66.1 ms**，生成单步 **670 → 422 ms**。
+
+数值：**反量化本身与标量版逐位相同**（256/256 完全一致，单独写测试验证过）。
+整条 logits 有 ~1.8e-5 的差异，来源是 NEON 点积的 4 路累加顺序（fp32 舍入），
+argmax 与 top5 不变。
+
+**试过但放弃**：把注意力内层（score 点积 / 加权求和）也换成 NEON。
+实测没有性能收益（注意力量占比很小，8 token→120 token 的 prefill 每 token
+耗时反而下降，说明它不是 O(n²) 主导），但因累加顺序改变，经 32 层放大后
+logits 最大偏差达到 0.52，故不采用，保持标量累加顺序。
+
+### 7. 后台可用核数自适应（无 root）
+
+**现象**：App 退到后台后，Android 把它挪到 `cpuset/background` 组，本机该组
+只允许 CPU 0-1，而配置的线程数是 4。线程数超过允许核数时，线程会在同步点
+互相等，性能崩坏（参见 ggtts #236、fanakai/den #27：4 核可用时用 6/8 线程，
+decode 从 31.7 tok/s 掉到 0.25 tok/s）。
+
+**为什么不能用 root 解决**：设备虽已 root，但用户设备普遍没有。cpuset 由系统
+按进程状态设置，非 root 无法修改（实测 `sched_setaffinity(0-7)` 返回 0 但
+实际仍被限制在 0-1，cpuset 是硬限制）。
+
+**修法**（来自 fanakai/den #27「Pick threads from the cores Android allows」）：
+
+| 位置 | 改动 |
+|---|---|
+| `cpuinfo.c` | 新增 `cpu_allowed_count()` / `cpu_allowed_list()`：读 `sched_getaffinity` 拿**此刻**允许的核。不能用 `sysconf(_SC_NPROCESSORS_ONLN)` 或 Java 的 `availableProcessors()` —— 它们恒报系统总核数（8），与实际可用核不一致 |
+| `matmul.c` | 新增 `matvec_refresh_threads()`：把线程数封顶到当前允许的核数；`g_rec_threads` 与生效值分开存，避免封顶结果污染推荐值（否则回到前台恢复不了） |
+| `model.c` | `model_forward` 开头调用 `matvec_refresh_threads()` —— 每次前向都重算，cpuset 变了能立刻跟上 |
+| `llama_bridge.cpp` | 加载日志里打印 `allowed_cpus` 与可用核列表，便于排查 |
+
+**实测**（本机，bench）：
+
+| 场景 | allowed | 生效线程 | prefill 8 token |
+|---|---|---|---|
+| 全核 | 8 (`0-7`) | 8 | 880 ms |
+| 后台（限 2 核）配置 threads=8 | 2 (`0-1`) | 2 | 2876 → 2064 ms |
+| 后台（限 2 核）配置 threads=4 | 2 (`0-1`) | 2 | 2666 ms |
+| 限 1 核 | 1 (`0`) | 1 | 3439 ms |
+
+数值一致性：全核与 2 核下 logits 均与改前逐元素相同（0 差异）。
 
 ## 没做什么 / 未验证
 
@@ -101,7 +152,7 @@
 - **Vulkan / GPU 加速**：未接入。`llama.cpp` 的 Vulkan 后端要求 Vulkan 1.2 core 特性（timeline semaphore 等），且其 `ggml-vulkan` 并无 `STQ1_0` 的 shader 实现，需要自行编写 shader。当前 APK 为纯 CPU 推理。
 - **OpenCL 路径**：仅做了能力探测，未实现 kernel（同样需要自行编写 `STQ1_0` 的 OpenCL kernel）。
 - **线程池**：每个 matmul 仍单独创建线程。按运算量估算，线程创建/回收开销占比很小（个位数百分比），故未做。
-- **Q6_K 的 NEON kernel**：写过一版但不正确（通道到 scale 的映射搞错），已放弃。评估其收益仅约 4–5%，不值得冒正确性风险。文件保留但未接入主路径。
+- ~~Q6_K 的 NEON kernel~~：已重新实现并接入主路径，见「6b」。
 
 ### 未验证
 

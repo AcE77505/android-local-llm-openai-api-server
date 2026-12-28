@@ -206,6 +206,10 @@ static void forward_chunk(model *m, const int *ids, int n, int pos_start, int ne
                 const int hkv = h / grp;
                 float *qhp = qp + (size_t)h * D;
                 float *sc = m->ws_score;
+                /* 注意：这里刻意保持标量累加顺序。
+                 * 换成 NEON 4 路累加后实测并无性能收益（注意力不是瓶颈），
+                 * 但会因累加顺序改变引入 ~1e-6 的误差，经 32 层放大后
+                 * logits 最大偏差达 0.52，故不采用。 */
                 for (int tt = 0; tt <= pos; tt++) {
                     size_t kb = ((size_t)il * m->n_ctx + (size_t)tt) * (size_t)kvdim
                                 + (size_t)hkv * D;
@@ -263,6 +267,10 @@ static void forward_chunk(model *m, const int *ids, int n, int pos_start, int ne
 
 float *model_forward(model *m, const int *ids, int n_tokens, int pos_start) {
     if (n_tokens <= 0) return NULL;
+
+    /* 每次前向都按当前 cpuset 允许的核数重算线程数：
+     * App 在前后台之间切换时可用核会变，线程数超了会互相等屏障。 */
+    matvec_refresh_threads();
 
     /* 分块：每块不超过工作区容量 */
     int off = 0;

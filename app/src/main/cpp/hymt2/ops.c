@@ -2,6 +2,9 @@
 #include "ops.h"
 #include <math.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 float h2f(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15) << 31;
