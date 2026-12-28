@@ -24,6 +24,10 @@ extern void   stq_matvec_neon_q8(const void *w, const void *act_q8, float *y,
                                  uint64_t n_in, uint64_t n_out,
                                  uint64_t j0, uint64_t j1);
 extern int    stq_neon_available(void);
+/* 批量：解码一次供 n_tok 个 token 复用（stq_neon.c） */
+extern void   stq_matvec_neon_q8_batch(const void *w, const void *act_q8,
+                                       float *y, uint64_t n_in, uint64_t n_out,
+                                       int n_tok, uint64_t j0, uint64_t j1);
 
 typedef struct {
     uint8_t  ql[128];
@@ -178,6 +182,97 @@ void matvec(const void *w, uint32_t type, const float *x, float *y,
         jb[k] = (mv_job){ base, row_bytes, type, x, y, n_in, n_out, j0, j1, q8, use_neon, use_i8mm };
         if (pthread_create(&th[k], NULL, mv_worker, &jb[k]) != 0) {
             mv_worker(&jb[k]);
+        } else started++;
+    }
+    for (int k = 0; k < started; k++) pthread_join(th[k], NULL);
+    free(q8);
+}
+
+
+/* ---------- 批量矩阵乘（prefill 用） ----------
+ *
+ * 外层按输出行并行，每行只解码一次，然后对 n_tok 个 token 各做一次点积。
+ * 关键收益是内存侧：整份权重每行只读一遍，而不是每个 token 读一遍。
+ */
+typedef struct {
+    const uint8_t *base;
+    size_t   row_bytes;
+    uint32_t type;
+    const float *x;      /* [n_tok][n_in] */
+    float   *y;          /* [n_tok][n_out] */
+    uint64_t n_in, n_out, j0, j1;
+    int      n_tok;
+    const void *q8;      /* 预量化的激活 [n_tok][nb] */
+    int      use_neon;
+} mm_job;
+
+static void mm_do_rows(mm_job *jb) {
+    if (jb->use_neon && jb->q8) {
+        stq_matvec_neon_q8_batch(jb->base, jb->q8, jb->y, jb->n_in, jb->n_out,
+                                 jb->n_tok, jb->j0, jb->j1);
+        return;
+    }
+    float *row = (float *)malloc(sizeof(float) * jb->n_in);
+    if (!row) return;
+    const int ntok = jb->n_tok;
+    for (uint64_t j = jb->j0; j < jb->j1; j++) {
+        dequant_row(jb->base + (size_t)j * jb->row_bytes, jb->type, row, jb->n_in);
+        for (int t = 0; t < ntok; t++) {
+            const float *xp = jb->x + (size_t)t * jb->n_in;
+            float acc = 0.0f;
+            for (uint64_t i = 0; i < jb->n_in; i++) acc += row[i] * xp[i];
+            jb->y[(size_t)t * jb->n_out + j] = acc;
+        }
+    }
+    free(row);
+}
+
+static void *mm_worker(void *arg) {
+    mm_do_rows((mm_job *)arg);
+    return NULL;
+}
+
+void matmul_batch(const void *w, uint32_t type, const float *x, float *y,
+                  uint64_t n_in, uint64_t n_out, int n_tok) {
+    if (n_tok <= 0) return;
+    if (n_tok == 1) { matvec(w, type, x, y, n_in, n_out); return; }
+
+    const size_t row_bytes = ggml_row_size(type, n_in);
+    const uint8_t *base = (const uint8_t *)w;
+    int nt = matvec_nthreads();
+
+    /* STQ1_0：把每个 token 的激活量化一次，之后整批共用 */
+    void *q8 = NULL;
+    int use_neon = 0;
+    if (type == GGML_TYPE_STQ1_0 && stq_neon_available() && (n_in % 256) == 0) {
+        const size_t one = stq_act_q8_size(n_in);
+        q8 = malloc(one * (size_t)n_tok);
+        if (q8) {
+            for (int t = 0; t < n_tok; t++)
+                stq_quantize_act(x + (size_t)t * n_in, (uint8_t *)q8 + one * (size_t)t, n_in);
+            use_neon = 1;
+        }
+    }
+
+    /* 行数少时线程开销不划算 */
+    if (n_out < 128 || nt <= 1) {
+        mm_job jb = { base, row_bytes, type, x, y, n_in, n_out, 0, n_out, n_tok, q8, use_neon };
+        mm_do_rows(&jb);
+        free(q8);
+        return;
+    }
+
+    pthread_t th[16];
+    mm_job jb[16];
+    int started = 0;
+    uint64_t per = (n_out + (uint64_t)nt - 1) / (uint64_t)nt;
+    for (int k = 0; k < nt; k++) {
+        uint64_t j0 = (uint64_t)k * per;
+        if (j0 >= n_out) break;
+        uint64_t j1 = j0 + per; if (j1 > n_out) j1 = n_out;
+        jb[k] = (mm_job){ base, row_bytes, type, x, y, n_in, n_out, j0, j1, n_tok, q8, use_neon };
+        if (pthread_create(&th[k], NULL, mm_worker, &jb[k]) != 0) {
+            mm_worker(&jb[k]);
         } else started++;
     }
     for (int k = 0; k < started; k++) pthread_join(th[k], NULL);

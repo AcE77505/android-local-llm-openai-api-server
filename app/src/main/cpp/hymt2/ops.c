@@ -53,19 +53,40 @@ void scale_inplace(float *x, int n, float s) { for (int i = 0; i < n; i++) x[i] 
 void mul_inplace(float *dst, const float *src, int n) { for (int i = 0; i < n; i++) dst[i] *= src[i]; }
 void add_inplace(float *dst, const float *src, int n) { for (int i = 0; i < n; i++) dst[i] += src[i]; }
 
-/* NEOX RoPE
- * 与 llama.cpp ggml_compute_forward_rope_f32 (NEOX) 等价：
- *   对每个 head，第 i 对是 (i, i + head_dim/2)，i in [0, head_dim/2)
- *   theta = pos * freq_base^(-2i/head_dim)
- *   x'[i]              = x[i]*cos - x[i+hd/2]*sin
- *   x'[i + head_dim/2] = x[i]*sin + x[i+hd/2]*cos
- */
+/* RoPE 的 cos/sin 只与 (pos, i) 有关，与 head 和层无关。
+ * 旧实现把 pow/cos/sin 放在 head 循环里，一层内同一 pos 被算了
+ * (n_head + n_head_kv) 次，再乘 n_layer —— 纯浪费。
+ * 现在每个位置只算一次，各 head 共用。 */
+void rope_prepare(int pos, int half, float freq_base, float *c, float *s) {
+    if (half <= 0) return;
+    const double base = (double)freq_base;
+    for (int i = 0; i < half; i++) {
+        double theta = (double)pos * pow(base, -(double)i / (double)half);
+        c[i] = (float)cos(theta);
+        s[i] = (float)sin(theta);
+    }
+}
+
+void rope_apply(float *x, int n_head, int head_dim, const float *c, const float *s) {
+    const int half = head_dim / 2;
+    for (int h = 0; h < n_head; h++) {
+        float *p = x + (size_t)h * head_dim;
+        for (int i = 0; i < half; i++) {
+            float a = p[i];
+            float b = p[i + half];
+            float ci = c[i], si = s[i];
+            p[i]        = a * ci - b * si;
+            p[i + half] = a * si + b * ci;
+        }
+    }
+}
+
+/* NEOX RoPE（保留：等价于 rope_prepare + rope_apply） */
 void rope_neox(float *x, int n_head, int head_dim, int pos, float freq_base) {
     const int half = head_dim / 2;
     for (int h = 0; h < n_head; h++) {
         float *p = x + (size_t)h * head_dim;
         for (int i = 0; i < half; i++) {
-            /* theta = pos * base^(-2i/head_dim) */
             double theta = (double)pos * pow((double)freq_base, -2.0 * (double)i / (double)head_dim);
             float c = (float)cos(theta);
             float s = (float)sin(theta);

@@ -60,11 +60,6 @@ int model_load(model *m, gguf_file *g, int n_ctx) {
 
     char nm[128];
     for (int i = 0; i < m->n_layer; i++) {
-        #define GET(field, fmt, tyvar) do { \
-            snprintf(nm, sizeof(nm), fmt, i); \
-            m->field[i] = tp(g, nm, &t, &ok); \
-            if (tyvar) m->tyvar[i] = t; \
-        } while (0)
         snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", i);
         m->attn_norm[i] = tp(g, nm, &t, &ok);
         snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", i);
@@ -87,7 +82,6 @@ int model_load(model *m, gguf_file *g, int n_ctx) {
         m->ffn_up[i] = tp(g, nm, &t, &ok); m->fu_t[i] = t;
         snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", i);
         m->ffn_down[i] = tp(g, nm, &t, &ok); m->fd_t[i] = t;
-        #undef GET
     }
     if (!ok) return -2;
 
@@ -96,6 +90,36 @@ int model_load(model *m, gguf_file *g, int n_ctx) {
     m->kv_k = (float *)calloc(kvsz, sizeof(float));
     m->kv_v = (float *)calloc(kvsz, sizeof(float));
     if (!m->kv_k || !m->kv_v) return -3;
+
+    /* ---- 一次性分配激活工作区，前向过程中不再 malloc ---- */
+    const int E = m->n_embd, FF = m->n_ff;
+    const int qdim = m->n_head * m->head_dim;
+    const int kvdim = m->n_head_kv * m->head_dim;
+    const int cap = MODEL_WS_TOKENS;
+    m->ws_cap = cap;
+
+    #define ALLOC(field, count, mult) do {                                  \
+        m->field = (float *)calloc((size_t)(count) * (size_t)(mult), sizeof(float)); \
+        if (!m->field) return -4;                                           \
+    } while (0)
+
+    ALLOC(ws_x,    cap, E);
+    ALLOC(ws_xn,   cap, E);
+    ALLOC(ws_q,    cap, qdim);
+    ALLOC(ws_attn, cap, qdim);
+    ALLOC(ws_k,    cap, kvdim);
+    ALLOC(ws_v,    cap, kvdim);
+    ALLOC(ws_proj, cap, E);
+    ALLOC(ws_g,    cap, FF);
+    ALLOC(ws_u,    cap, FF);
+    #undef ALLOC
+
+    m->ws_score = (float *)calloc((size_t)n_ctx, sizeof(float));
+    m->rope_c   = (float *)calloc((size_t)(m->head_dim / 2), sizeof(float));
+    m->rope_s   = (float *)calloc((size_t)(m->head_dim / 2), sizeof(float));
+    m->logits   = (float *)calloc((size_t)m->n_vocab, sizeof(float));
+    if (!m->ws_score || !m->rope_c || !m->rope_s || !m->logits) return -4;
+
     m->n_past = 0;
     return 0;
 }
@@ -107,123 +131,151 @@ void model_free(model *m) {
     free(m->ffn_gate); free(m->ffn_up); free(m->ffn_down);
     free(m->fg_t); free(m->fu_t); free(m->fd_t);
     free(m->kv_k); free(m->kv_v);
+    free(m->ws_x); free(m->ws_xn);
+    free(m->ws_q); free(m->ws_attn);
+    free(m->ws_k); free(m->ws_v);
+    free(m->ws_proj); free(m->ws_g); free(m->ws_u);
+    free(m->ws_score); free(m->rope_c); free(m->rope_s);
+    free(m->logits);
     memset(m, 0, sizeof(*m));
 }
 
-/* 单 token 前向。pos = 该 token 的位置 */
-static void forward_one(model *m, int id, int pos, float *logits) {
-    const int E = m->n_embd, H = m->n_head, HKV = m->n_head_kv, D = m->head_dim;
+/* 处理一段（<= ws_cap 个）token 的前向。
+ * need_logits 为真时，对这段的最后一个 token 算 final norm + lm_head。 */
+static void forward_chunk(model *m, const int *ids, int n, int pos_start, int need_logits) {
+    const int E = m->n_embd, FF = m->n_ff;
+    const int H = m->n_head, HKV = m->n_head_kv, D = m->head_dim;
     const int qdim = H * D, kvdim = HKV * D;
+    const size_t rowb_embd = ggml_row_size(m->tok_embd_t, (uint64_t)E);
 
-    float *x  = (float *)malloc(sizeof(float) * E);
-    float *xn = (float *)malloc(sizeof(float) * E);
-    float *q  = (float *)malloc(sizeof(float) * qdim);
-    float *k  = (float *)malloc(sizeof(float) * kvdim);
-    float *v  = (float *)malloc(sizeof(float) * kvdim);
-    float *attn_out = (float *)malloc(sizeof(float) * qdim);
-    float *proj = (float *)malloc(sizeof(float) * E);
-    float *g   = (float *)malloc(sizeof(float) * m->n_ff);
-    float *u   = (float *)malloc(sizeof(float) * m->n_ff);
-    float *sc  = (float *)malloc(sizeof(float) * (pos + 1));
+    float *X    = m->ws_x;
+    float *XN   = m->ws_xn;
+    float *Q    = m->ws_q;
+    float *ATT  = m->ws_attn;
+    float *K    = m->ws_k;
+    float *V    = m->ws_v;
+    float *PROJ = m->ws_proj;
+    float *G    = m->ws_g;
+    float *U    = m->ws_u;
 
-    /* token embedding（Q6_K，可能是单行，取第 id 行） */
-    {
-        /* token_embd 形状 [n_embd, n_vocab]：ne[0]=n_embd 是一行 */
-        size_t rowb = ggml_row_size(m->tok_embd_t, (uint64_t)E);
-        const void *rp = (const uint8_t *)m->tok_embd + (size_t)id * rowb;
-        dequant_row(rp, m->tok_embd_t, x, (uint64_t)E);
+    /* --- 1) token embedding（每 token 只反量化一行） --- */
+    for (int t = 0; t < n; t++) {
+        const void *rp = (const uint8_t *)m->tok_embd + (size_t)ids[t] * rowb_embd;
+        dequant_row(rp, m->tok_embd_t, X + (size_t)t * E, (uint64_t)E);
     }
 
+    /* --- 2) 逐层 --- */
     for (int il = 0; il < m->n_layer; il++) {
-        float *residual = (float *)malloc(sizeof(float) * E);
-        memcpy(residual, x, sizeof(float) * E);
+        /* attention 前的 rmsnorm，逐 token */
+        for (int t = 0; t < n; t++)
+            rms_norm(XN + (size_t)t * E, X + (size_t)t * E,
+                     (const float *)m->attn_norm[il], E, m->eps);
 
-        /* --- attention --- */
-        rms_norm(xn, x, (const float *)m->attn_norm[il], E, m->eps);
+        /* qkv：批量，一行权重只解码一次供给 n 个 token */
+        matmul_batch(m->wq[il], m->wq_t[il], XN, Q, (uint64_t)E, (uint64_t)qdim, n);
+        matmul_batch(m->wk[il], m->wk_t[il], XN, K, (uint64_t)E, (uint64_t)kvdim, n);
+        matmul_batch(m->wv[il], m->wv_t[il], XN, V, (uint64_t)E, (uint64_t)kvdim, n);
 
-        matvec(m->wq[il], m->wq_t[il], xn, q, (uint64_t)E, (uint64_t)qdim);
-        matvec(m->wk[il], m->wk_t[il], xn, k, (uint64_t)E, (uint64_t)kvdim);
-        matvec(m->wv[il], m->wv_t[il], xn, v, (uint64_t)E, (uint64_t)kvdim);
+        for (int t = 0; t < n; t++) {
+            const int pos = pos_start + t;
+            float *qp = Q + (size_t)t * qdim;
+            float *kp = K + (size_t)t * kvdim;
+            float *vp = V + (size_t)t * kvdim;
 
-        /* RoPE —— 注意在 q/k norm 之前！ */
-        rope_neox(q, H,   D, pos, m->rope_base);
-        rope_neox(k, HKV, D, pos, m->rope_base);
+            /* RoPE（在 q/k norm 之前，本模型特有），cos/sin 每个位置只算一次 */
+            rope_prepare(pos, D / 2, m->rope_base, m->rope_c, m->rope_s);
+            rope_apply(qp, H,   D, m->rope_c, m->rope_s);
+            rope_apply(kp, HKV, D, m->rope_c, m->rope_s);
 
-        /* q_norm / k_norm（RMSNorm，无权重平移，直接按 head 归一） */
-        for (int h = 0; h < H; h++)
-            rms_norm(q + (size_t)h * D, q + (size_t)h * D, m->q_norm[il], D, m->eps);
-        for (int h = 0; h < HKV; h++)
-            rms_norm(k + (size_t)h * D, k + (size_t)h * D, m->k_norm[il], D, m->eps);
+            /* q_norm / k_norm：按 head 做 RMSNorm */
+            for (int h = 0; h < H; h++)
+                rms_norm(qp + (size_t)h * D, qp + (size_t)h * D, m->q_norm[il], D, m->eps);
+            for (int h = 0; h < HKV; h++)
+                rms_norm(kp + (size_t)h * D, kp + (size_t)h * D, m->k_norm[il], D, m->eps);
 
-        /* 存入 KV cache */
-        {
+            /* 写 KV cache */
             size_t base = ((size_t)il * m->n_ctx + (size_t)pos) * (size_t)kvdim;
-            memcpy(m->kv_k + base, k, sizeof(float) * kvdim);
-            memcpy(m->kv_v + base, v, sizeof(float) * kvdim);
+            memcpy(m->kv_k + base, kp, sizeof(float) * kvdim);
+            memcpy(m->kv_v + base, vp, sizeof(float) * kvdim);
+
+            /* 多头注意力（GQA） */
+            const float kq_scale = 1.0f / sqrtf((float)D);
+            const int grp = H / HKV;
+            float *outp_all = ATT + (size_t)t * qdim;
+            for (int h = 0; h < H; h++) {
+                const int hkv = h / grp;
+                float *qhp = qp + (size_t)h * D;
+                float *sc = m->ws_score;
+                for (int tt = 0; tt <= pos; tt++) {
+                    size_t kb = ((size_t)il * m->n_ctx + (size_t)tt) * (size_t)kvdim
+                                + (size_t)hkv * D;
+                    const float *khp = m->kv_k + kb;
+                    float acc = 0.0f;
+                    for (int d = 0; d < D; d++) acc += qhp[d] * khp[d];
+                    sc[tt] = acc * kq_scale;
+                }
+                softmax_inplace(sc, pos + 1);
+                float *outp = outp_all + (size_t)h * D;
+                memset(outp, 0, sizeof(float) * D);
+                for (int tt = 0; tt <= pos; tt++) {
+                    size_t vb = ((size_t)il * m->n_ctx + (size_t)tt) * (size_t)kvdim
+                                + (size_t)hkv * D;
+                    const float *vhp = m->kv_v + vb;
+                    const float w = sc[tt];
+                    for (int d = 0; d < D; d++) outp[d] += w * vhp[d];
+                }
+            }
         }
 
-        /* 多头注意力（GQA：n_head 个 q 头共享 n_head_kv 个 kv 头） */
-        const float kq_scale = 1.0f / sqrtf((float)D);
-        const int grp = H / HKV;
-        for (int h = 0; h < H; h++) {
-            const int hkv = h / grp;
-            float *qp = q + (size_t)h * D;
-            /* 算 score */
-            for (int t = 0; t <= pos; t++) {
-                size_t kb = ((size_t)il * m->n_ctx + (size_t)t) * (size_t)kvdim + (size_t)hkv * D;
-                const float *kp = m->kv_k + kb;
-                float acc = 0.0f;
-                for (int d = 0; d < D; d++) acc += qp[d] * kp[d];
-                sc[t] = acc * kq_scale;
-            }
-            softmax_inplace(sc, pos + 1);
-            /* 加权求和 */
-            float *outp = attn_out + (size_t)h * D;
-            memset(outp, 0, sizeof(float) * D);
-            for (int t = 0; t <= pos; t++) {
-                size_t vb = ((size_t)il * m->n_ctx + (size_t)t) * (size_t)kvdim + (size_t)hkv * D;
-                const float *vp = m->kv_v + vb;
-                float w = sc[t];
-                for (int d = 0; d < D; d++) outp[d] += w * vp[d];
-            }
+        /* wo 投影（批量）+ residual */
+        matmul_batch(m->wo[il], m->wo_t[il], ATT, PROJ, (uint64_t)qdim, (uint64_t)E, n);
+        for (int t = 0; t < n; t++)
+            add_inplace(PROJ + (size_t)t * E, X + (size_t)t * E, E);
+
+        /* FFN 前的 rmsnorm：把 PROJ 当作新的 X */
+        for (int t = 0; t < n; t++)
+            rms_norm(XN + (size_t)t * E, PROJ + (size_t)t * E,
+                     m->ffn_norm[il], E, m->eps);
+
+        matmul_batch(m->ffn_gate[il], m->fg_t[il], XN, G, (uint64_t)E, (uint64_t)FF, n);
+        matmul_batch(m->ffn_up[il],   m->fu_t[il], XN, U, (uint64_t)E, (uint64_t)FF, n);
+        for (int t = 0; t < n; t++) {
+            float *gp = G + (size_t)t * FF;
+            float *up = U + (size_t)t * FF;
+            silu_inplace(gp, FF);
+            mul_inplace(gp, up, FF);
         }
 
-        /* wo 投影 + residual */
-        matvec(m->wo[il], m->wo_t[il], attn_out, proj, (uint64_t)qdim, (uint64_t)E);
-        add_inplace(proj, residual, E);
-        memcpy(x, proj, sizeof(float) * E);
-        free(residual);
-        residual = NULL;
-
-        /* --- FFN --- */
-        residual = (float *)malloc(sizeof(float) * E);   /* 重新分配，不能复用已释放的指针 */
-        memcpy(residual, x, sizeof(float) * E);
-        rms_norm(xn, x, m->ffn_norm[il], E, m->eps);
-
-        matvec(m->ffn_gate[il], m->fg_t[il], xn, g, (uint64_t)E, (uint64_t)m->n_ff);
-        matvec(m->ffn_up[il],   m->fu_t[il], xn, u, (uint64_t)E, (uint64_t)m->n_ff);
-        silu_inplace(g, m->n_ff);
-        mul_inplace(g, u, m->n_ff);
-        matvec(m->ffn_down[il], m->fd_t[il], g, proj, (uint64_t)m->n_ff, (uint64_t)E);
-        add_inplace(proj, residual, E);
-        memcpy(x, proj, sizeof(float) * E);
-        free(residual);
+        /* down 投影（批量）：y 写回 X，直接叠加 residual（PROJ 里是残差后的值） */
+        matmul_batch(m->ffn_down[il], m->fd_t[il], G, X, (uint64_t)FF, (uint64_t)E, n);
+        for (int t = 0; t < n; t++)
+            add_inplace(X + (size_t)t * E, PROJ + (size_t)t * E, E);
     }
 
-    /* final norm + lm_head（复用 tok_embd，GGUF 里没有独立 output 张量） */
-    rms_norm(xn, x, m->output_norm, E, m->eps);
-    matvec(m->tok_embd, m->tok_embd_t, xn, logits, (uint64_t)E, (uint64_t)m->n_vocab);
-
-    free(x); free(xn); free(q); free(k); free(v);
-    free(attn_out); free(proj); free(g); free(u); free(sc);
+    /* --- 3) 只对最后一个 token 算 lm_head --- */
+    if (need_logits) {
+        float *last = X + (size_t)(n - 1) * E;
+        float *xn = XN;    /* 复用第一个 slot 作临时 final-norm 输出 */
+        rms_norm(xn, last, m->output_norm, E, m->eps);
+        matvec(m->tok_embd, m->tok_embd_t, xn, m->logits, (uint64_t)E, (uint64_t)m->n_vocab);
+    }
 }
 
 float *model_forward(model *m, const int *ids, int n_tokens, int pos_start) {
-    float *logits = (float *)malloc(sizeof(float) * m->n_vocab);
-    for (int i = 0; i < n_tokens; i++)
-        forward_one(m, ids[i], pos_start + i, logits);
+    if (n_tokens <= 0) return NULL;
+
+    /* 分块：每块不超过工作区容量 */
+    int off = 0;
+    while (off < n_tokens) {
+        int n = n_tokens - off;
+        if (n > m->ws_cap) n = m->ws_cap;
+        int last = (off + n == n_tokens);
+        forward_chunk(m, ids + off, n, pos_start + off, last);
+        off += n;
+    }
+
     m->n_past = pos_start + n_tokens;
-    return logits;
+    return m->logits;
 }
 
 int sample_greedy(const float *logits, int n_vocab) {

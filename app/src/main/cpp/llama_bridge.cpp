@@ -269,8 +269,8 @@ Java_com_aibendi_llm_core_inference_LlamaBridge_sample(
         LOGE("model_forward returned null");
         return -1;
     }
+    // lg 指向 model 内部缓冲（m.logits），生命周期到 unload，不可 free
     memcpy(s->logits, lg, sizeof(float) * n_vocab);
-    free(lg);
 
     s->n_past += (int)s->pending.size();
     for (int t : s->pending) s->history.push_back(t);

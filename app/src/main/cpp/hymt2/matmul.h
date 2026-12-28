@@ -14,9 +14,20 @@ void dequant_row(const void *src, uint32_t type, float *out, uint64_t n_per_row)
 
 /* y[n_out] = W[n_out][n_in] * x[n_in]
  * W 的 ne[0]=n_in, ne[1]=n_out
+ * n_tok==1 的稳态生成走这条（STQ1_0 有 NEON 整数点积快路径）。
  */
 void matvec(const void *w, uint32_t type, const float *x, float *y,
             uint64_t n_in, uint64_t n_out);
+
+/* 批量版：x 是 [n_tok][n_in]，y 是 [n_tok][n_out]（均连续）。
+ *
+ * 为什么需要它：单 token 时每算一行都要把该行的量化块解码一次，
+ * 而且整份权重（本模型 461MB）每个 token 都要从头读一遍；
+ * prefill N 个 token 就是 N 遍。批量后一行只解码/读取一次，
+ * 结果供 n_tok 个 token 共用，权重侧开销摊薄 n_tok 倍。
+ */
+void matmul_batch(const void *w, uint32_t type, const float *x, float *y,
+                  uint64_t n_in, uint64_t n_out, int n_tok);
 
 #endif
 

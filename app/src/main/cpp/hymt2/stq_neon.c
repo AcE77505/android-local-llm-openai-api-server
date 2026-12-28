@@ -192,6 +192,126 @@ void stq_matvec_neon_q8(const void *w, const void *act_q8_v,
     }
 }
 
+
+/* ---------- 批量：解码一次，供多 token 复用 ----------
+ *
+ * 单 token 版里 decode（vqtbl 查表 + 移位，约 30 条指令）和点积
+ * （16 条 vdot）是绑在一起的，每算一个 token 都要重做一遍 decode。
+ * 批量版把 decode 结果落到 256 字节的 int8 三值缓冲里，n_tok 个 token
+ * 共用，于是每个 token 只需 16 条 vdot。
+ */
+#if defined(__ARM_FEATURE_DOTPROD)
+
+/* 解码一个 block 的 256 个权重到 int8 三值 {-1,0,+1} */
+static inline void decode_block_i8(const block_stq1_0 *x, int8_t *out) {
+    const uint8x16_t m3     = vdupq_n_u8(3);
+    const uint8x16_t maskf  = vdupq_n_u8(0x0F);
+    const uint8x16_t one    = vdupq_n_u8(1);
+    const uint8x16x2_t cb2  = { { vld1q_u8(CB), vld1q_u8(CB + 16) } };
+
+    for (int half = 0; half < 2; half++) {
+        const uint8x16_t packed = vld1q_u8(x->qs + half * 16);
+        const uint8x16_t lo = vandq_u8(packed, maskf);
+        const uint8x16_t hi = vshrq_n_u8(packed, 4);
+        const uint8x16_t idx0 = vzip1q_u8(lo, hi);
+        const uint8x16_t idx1 = vzip2q_u8(lo, hi);
+        const uint8_t *sp = x->sign + half * 4;
+        const uint8x16_t s0 = vcombine_u8(vld1_u8(g_b2b_0[sp[0]]), vld1_u8(g_b2b_0[sp[1]]));
+        const uint8x16_t s1 = vcombine_u8(vld1_u8(g_b2b_0[sp[2]]), vld1_u8(g_b2b_0[sp[3]]));
+        const uint8x16_t sel0 = vqtbl2q_u8(cb2, vorrq_u8(idx0, s0));
+        const uint8x16_t sel1 = vqtbl2q_u8(cb2, vorrq_u8(idx1, s1));
+        int8_t *o = out + half * 128;
+        vst1q_s8(o +   0, vreinterpretq_s8_u8(vsubq_u8(vandq_u8(sel0, m3), one)));
+        vst1q_s8(o +  16, vreinterpretq_s8_u8(vsubq_u8(vandq_u8(vshrq_n_u8(sel0, 2), m3), one)));
+        vst1q_s8(o +  32, vreinterpretq_s8_u8(vsubq_u8(vandq_u8(vshrq_n_u8(sel0, 4), m3), one)));
+        vst1q_s8(o +  48, vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(sel0, 6), one)));
+        vst1q_s8(o +  64, vreinterpretq_s8_u8(vsubq_u8(vandq_u8(sel1, m3), one)));
+        vst1q_s8(o +  80, vreinterpretq_s8_u8(vsubq_u8(vandq_u8(vshrq_n_u8(sel1, 2), m3), one)));
+        vst1q_s8(o +  96, vreinterpretq_s8_u8(vsubq_u8(vandq_u8(vshrq_n_u8(sel1, 4), m3), one)));
+        vst1q_s8(o + 112, vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(sel1, 6), one)));
+    }
+}
+
+#endif /* dotprod */
+
+/* 批量矩阵乘：y[t][j] = W[j] . act_q8[t]  (t=0..n_tok-1, j=j0..j1-1)
+ * act_q8 布局 [n_tok][nb] 个 block_q8_K */
+void stq_matvec_neon_q8_batch(const void *w, const void *act_q8_v,
+                              float *y, uint64_t n_in, uint64_t n_out,
+                              int n_tok, uint64_t j0, uint64_t j1) {
+    const block_q8_K *act = (const block_q8_K *)act_q8_v;
+    if (!g_b2b_ready) build_b2b();
+    const uint64_t nb = n_in / 256;
+    const size_t row_bytes = nb * 42;
+    const uint8_t *base = (const uint8_t *)w;
+
+    int8_t wbuf[256];
+    /* n_tok 由调用方保证与激活缓冲一致；这里不截断（截断会静默算错），
+     * 超过栈缓冲上限时改用堆分配。 */
+    float acc_stack[64];
+    float *acc = acc_stack;
+    float *acc_heap = NULL;
+    if (n_tok > 64) {
+        acc_heap = (float *)malloc(sizeof(float) * (size_t)n_tok);
+        if (!acc_heap) return;
+        acc = acc_heap;
+    }
+
+#if !defined(__ARM_FEATURE_DOTPROD)
+    int32_t *ssum = (int32_t *)calloc((size_t)n_tok, sizeof(int32_t));
+    if (!ssum) { free(acc_heap); return; }
+#endif
+
+    for (uint64_t j = j0; j < j1; j++) {
+        const block_stq1_0 *rp = (const block_stq1_0 *)(base + j * row_bytes);
+        for (int t = 0; t < n_tok; t++) acc[t] = 0.0f;
+
+        for (uint64_t b = 0; b < nb; b++) {
+#if defined(__ARM_FEATURE_DOTPROD)
+            decode_block_i8(&rp[b], wbuf);
+            const float dw = fp16_to_fp32(rp[b].d);
+            for (int t = 0; t < n_tok; t++) {
+                const block_q8_K *aq = &act[(size_t)t * nb + b];
+                int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+                for (int k = 0; k < 256; k += 64) {
+                    s0 = vdotq_s32(s0, vld1q_s8(wbuf + k +  0), vld1q_s8(aq->qs + k +  0));
+                    s1 = vdotq_s32(s1, vld1q_s8(wbuf + k + 16), vld1q_s8(aq->qs + k + 16));
+                    s2 = vdotq_s32(s2, vld1q_s8(wbuf + k + 32), vld1q_s8(aq->qs + k + 32));
+                    s3 = vdotq_s32(s3, vld1q_s8(wbuf + k + 48), vld1q_s8(aq->qs + k + 48));
+                }
+                int32x4_t sum = vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3));
+                acc[t] += dw * aq->d * (float)vaddvq_s32(sum);
+            }
+#else
+            /* 无 dotprod：标量兜底 */
+            for (int t = 0; t < n_tok; t++) ssum[t] = 0;
+            for (int g = 0; g < 64; ++g) {
+                const uint8_t c4 = (uint8_t)((rp[b].qs[g >> 1] >> (4 * (g & 1))) & 0x0F);
+                const uint8_t sg = (uint8_t)((rp[b].sign[g >> 3] >> (g & 7)) & 0x01);
+                const uint8_t qp = CB[((uint32_t)sg << 4) | c4];
+                const int chunk = g >> 4, gloc = g & 15;
+                const int bs = chunk * 64 + gloc;
+                const int v0 = ((qp >> 0) & 3) - 1, v1 = ((qp >> 2) & 3) - 1;
+                const int v2 = ((qp >> 4) & 3) - 1, v3 = ((qp >> 6) & 3) - 1;
+                for (int t = 0; t < n_tok; t++) {
+                    const int8_t *q = act[(size_t)t * nb + b].qs;
+                    ssum[t] += v0 * q[bs] + v1 * q[bs + 16] + v2 * q[bs + 32] + v3 * q[bs + 48];
+                }
+            }
+            for (int t = 0; t < n_tok; t++)
+                acc[t] += fp16_to_fp32(rp[b].d) * act[(size_t)t * nb + b].d * (float)ssum[t];
+#endif
+        }
+
+        for (int t = 0; t < n_tok; t++)
+            y[(size_t)t * n_out + j] = acc[t];
+    }
+#if !defined(__ARM_FEATURE_DOTPROD)
+    free(ssum);
+#endif
+    free(acc_heap);
+}
+
 /* 便捷入口（自己量化激活） */
 void stq_matvec_neon(const void *w, const float *x, float *y,
                      uint64_t n_in, uint64_t n_out) {
