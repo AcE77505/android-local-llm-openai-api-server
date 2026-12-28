@@ -125,8 +125,10 @@ Java_com_aibendi_llm_core_inference_LlamaBridge_backendInit(JNIEnv *, jclass) {
     const cpu_info *ci = cpuinfo_get();
     isa_dump(ic);
     cpuinfo_dump(ci);
-    LOGI("hymt2 backend init: neon=%d dotprod=%d i8mm=%d, cores=%d threads=%d",
-         ic->neon, ic->dotprod, ic->i8mm, ci->n_cores, ci->recommended_threads);
+    LOGI("hymt2 backend init: neon=%d dotprod=%d i8mm=%d, cores=%d big=%d "
+         "threads=%d perf_mask=0x%x",
+         ic->neon, ic->dotprod, ic->i8mm, ci->n_cores, ci->n_big,
+         ci->recommended_threads, (unsigned)ci->big_mask);
 }
 
 JNIEXPORT void JNICALL
@@ -186,9 +188,9 @@ Java_com_aibendi_llm_core_inference_LlamaBridge_load(
         char al[64] = "";
         cpu_allowed_list(al, (int)sizeof(al));
         LOGI("model loaded: layers=%d embd=%d vocab=%d ctx=%d threads=%d "
-             "allowed_cpus=%d [%s]",
+             "allowed_cpus=%d [%s] perf_mask=0x%x",
              s->m.n_layer, s->m.n_embd, s->m.n_vocab, s->m.n_ctx, matvec_nthreads(),
-             cpu_allowed_count(), al);
+             cpu_allowed_count(), al, (unsigned)cpu_compute_mask());
     }
     return reinterpret_cast<jlong>(s);
 }

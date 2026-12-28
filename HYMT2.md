@@ -79,7 +79,7 @@
 | `ops.c` | RoPE 的 cos/sin 按位置预计算一次；旧实现每个 head、每一层都重算 `pow`/`cos`/`sin` |
 | `model.h` / `model.c` | `model_forward` 改为返回内部 logits 缓冲（调用方不再 free）；超过 64 token 自动分块 |
 
-**实测**（本机 Cortex-A55，`-O3 -march=armv8.2-a+dotprod`，单次纯 CPU）：
+**实测**（本机 4×A76 + 4×A55，`-O3 -march=armv8.2-a+dotprod`，单次纯 CPU）：
 
 | prompt token | 改前 | 改后 | 加速 |
 |---|---|---|---|
@@ -198,6 +198,40 @@ U+FFFD（不可逆）。实测同一句中文：`json.dumps`（`\uXXXX` 转义�
 译文恢复为 `The weather is nice today.`；`你好` 由 5 变回 4。与 `\uXXXX`
 转义写法结果一致。
 
+### 9. 同频大小核识别 + decode 绑核（decode ×1.5~2.1）
+
+**问题**：`cpuinfo.c` 原来只按 `cpuinfo_max_freq` 聚类判大小核。有的 SoC 大小核
+**同频**——本机实测 4×Cortex-A55（`CPU part 0xd05`，`cpu_capacity=365`）+
+4×Cortex-A76（`0xd0b`，`cpu_capacity=1024`），主频全是 2000 MHz。按频率分不开，
+于是被判成"同构 8 核"→ 8 线程、每条 matmul 输出行**平均**切 8 份 →
+A76 线程干完在 `pthread_join` 上等 A55 线程。实测整进程 `taskset` 限到 4 个大核
+（0xf0）后 decode 单步显著变快（见下表），说明这就是瓶颈。
+
+**修法**：
+
+| 位置 | 改动 |
+|---|---|
+| `cpuinfo.c` | 优先读 `/sys/devices/system/cpu/cpuN/cpu_capacity`（同频大小核只有它能区分）；取 `>= 最快核 50%` 为"性能层"，写入 `big_mask`；读不到才退回按频率聚类；`recommended_threads` = 性能层核数 |
+| `cpuinfo.c` | 新增 `cpu_compute_mask()`：性能层 ∩ 当前 `sched_getaffinity` 允许的核；交集为空（后台只剩小核）退回允许集全体；同构芯片返回 0（不限制） |
+| `matmul.c` | 新增 `bind_self()`：`matvec`/`matmul_batch` 里调用线程 + 每个 worker 线程 `sched_setaffinity` 绑到 `cpu_compute_mask()` |
+| `matmul.c` | `matvec_refresh_threads()` 再按"允许且属于性能层"的核数封顶线程数 |
+| `llama_bridge.cpp` | 启动/加载日志打印 `big=`、`perf_mask=` |
+
+**实测**（同一份源码 A/B：`speed4` 20 步 decode，24 token prefill）：
+
+| 版本 | prefill 24 | decode 20 步 |
+|---|---|---|
+| 改前（8 线程/8 核） | 1.80–2.03 s | 0.414–0.425 s/tok |
+| 改后（4 线程/4 大核，绑核） | 1.34–1.36 s | 0.270–0.282 s/tok |
+| 对照：改前源码 `taskset f0` | — | 0.275–0.280 s/tok（与改后一致） |
+
+即：改后自带绑核的效果 = 用 `taskset` 手动限大核，**decode 约 1.5×**（本机某次
+`hymt2-cli` 差值测量看到 2.1×，不同轮次波动较大，以 `speed4` 同轮 A/B 为准）。
+prefill 也顺带变快（batched 路径同样绑大核、4 线程）。
+
+**注意**：`matvec_refresh_threads` 的后台 cpuset 自适应仍生效——后台只允许
+`0-1`（小核）时，`cpu_compute_mask` 交集为空 → 退回允许集，仍是 2 线程。
+
 ## 没做什么 / 未验证
 
 ### 未实现
@@ -211,14 +245,16 @@ U+FFFD（不可逆）。实测同一句中文：`json.dumps`（`\uXXXX` 转义�
 
 - **真机端到端**：已在真机上通过 HTTP 验证（App 安装新 APK 后，`/v1/chat/completions` 返回正确译文 `The weather is nice today.`，usage 正常；chat template、预填充批量化、Q6_K NEON、UTF-8 解码均在真机上生效）。未做的是 App **界面交互**层面的走查。engine 层数值一致性另有本机 CLI 逐元素比对 logits 为证。
 - **i8mm 路径**：kernel 已写好并可编译，但在支持 i8mm 的 CPU 上**未做过实测**。
-- **性能**：生成阶段全核约 0.42 s/step、2 核约 2.1 s/step（单 token 步进，取决于 SoC 与散热）；prefill 速度见「6. 预填充批量化」、lm_head/生成单步见「6b Q6_K NEON」的实测表。**未与 `llama.cpp` 在同机型做严格对比**。
+- **性能**：生成阶段 4 大核约 0.27 s/step（改前 8 核等分约 0.42 s/step）、2 核约 2.1 s/step（单 token 步进，取决于 SoC 与散热）；prefill 速度见「6. 预填充批量化」、lm_head/生成单步见「6b Q6_K NEON」的实测表。**未与 `llama.cpp` 在同机型做严格对比**。
 - **并发**：服务端推理为串行（单模型上下文互斥），并发请求会排队。
 
 ### 已知问题
 
 - ~~首次请求耗时偏高~~：已修复，见上文「6. 预填充批量化」。
-- App 的 `nThreads` 默认 4，界面没有可调入口；即使允许核数是 8，也只用 4 线程
-  （`matvec_refresh_threads` 取 `min(配置, allowed)`）。想吃满 8 核需把默认改成自动或加一个设置项。
+- App 的 `nThreads` 默认 4，界面没有可调入口。**不要**为了"吃满 8 核"把默认改大：
+  本机是 4×A76 + 4×A55 **同频**大小核，线程数超过性能层核数（4）只会让大核线程
+  去等小核线程（见「9」）。现由 `cpu_compute_mask()` 绑大核 + `matvec_refresh_threads`
+  封顶到性能层核数兜底。
 - 上游 `ChatTemplate` 的 `detectFromName()` 在模型名不含 `hy-mt` / `hunyuan` / `hymt` 时才回退到 ChatML 猜测；若用户导入其他 Hunyuan 系列模型，需确认名称匹配生效。
 
 ---

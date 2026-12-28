@@ -6,6 +6,7 @@
  *  2) 其它量化类型（Q6_K/F32/F16）：行缓冲 + 多线程
  *  3) 行数太少（<128）：线程开销不划算，走单线程
  */
+#define _GNU_SOURCE
 #include "matmul.h"
 #include "stq.h"
 #include "ops.h"
@@ -17,6 +18,19 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sched.h>
+
+/* 把当前线程绑到 mask 指定的核上。mask==0 表示不限制。
+ * 不绑核的后果：线程会被调度器分散到大小核，而 matmul 是逐行等分的，
+ * 慢核线程成为屏障上的落后者 —— 实测同频 4xA76+4xA55 上 decode 慢 2.1 倍。 */
+static void bind_self(uint32_t mask) {
+    if (mask == 0) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < CPU_SETSIZE && i < 32; i++)
+        if (mask & (1u << i)) CPU_SET(i, &set);
+    if (CPU_COUNT(&set) > 0) sched_setaffinity(0, sizeof(set), &set);
+}
 
 /* NEON 入口（在 stq_neon.c 中实现，无 NEON 时该文件为空） */
 extern void   stq_quantize_act(const float *x, void *out_q8, uint64_t n_in);
@@ -114,12 +128,14 @@ typedef struct {
     const void *q8;     /* 预量化的激活（仅 STQ1_0 路径） */
     int      use_neon;
     int      use_i8mm;
+    uint32_t mask;      /* 绑核掩码（0 = 不限制） */
 } mv_job;
 
 static int g_nthreads = 0;
 
 static void *mv_worker(void *arg) {
     mv_job *jb = (mv_job *)arg;
+    bind_self(jb->mask);
     if (jb->use_neon && jb->q8) {
         if (jb->use_i8mm)
             stq_matvec_i8mm_q8(jb->base, jb->q8, jb->y, jb->n_in, jb->n_out, jb->j0, jb->j1);
@@ -189,6 +205,14 @@ int matvec_refresh_threads(void) {
     int allowed = cpu_allowed_count();
     int eff = want;
     if (allowed > 0 && eff > allowed) eff = allowed;
+    /* 再按"允许且属于性能层"的核数封顶：小核是屏障上的落后者，
+     * 线程数超过性能层核数只会让大核线程去等小核线程。 */
+    uint32_t m = cpu_compute_mask();
+    if (m) {
+        int nbig = 0;
+        for (int i = 0; i < 32; i++) if (m & (1u << i)) nbig++;
+        if (nbig > 0 && eff > nbig) eff = nbig;
+    }
     if (eff < 1) eff = 1;
     if (eff > 16) eff = 16;
     g_nthreads = eff;
@@ -202,6 +226,8 @@ void matvec(const void *w, uint32_t type, const float *x, float *y,
     const size_t row_bytes = ggml_row_size(type, n_in);
     const uint8_t *base = (const uint8_t *)w;
     int nt = matvec_nthreads();
+    const uint32_t mask = cpu_compute_mask();
+    bind_self(mask);   /* 调用线程也要在性能核上：量化激活等都是它在做 */
 
     /* 决定走 NEON q8 路径吗 */
     int use_neon = 0;
@@ -256,7 +282,7 @@ void matvec(const void *w, uint32_t type, const float *x, float *y,
         uint64_t j0 = (uint64_t)k * per;
         if (j0 >= n_out) break;
         uint64_t j1 = j0 + per; if (j1 > n_out) j1 = n_out;
-        jb[k] = (mv_job){ base, row_bytes, type, x, y, n_in, n_out, j0, j1, q8, use_neon, use_i8mm };
+        jb[k] = (mv_job){ base, row_bytes, type, x, y, n_in, n_out, j0, j1, q8, use_neon, use_i8mm, mask };
         if (pthread_create(&th[k], NULL, mv_worker, &jb[k]) != 0) {
             mv_worker(&jb[k]);
         } else started++;
@@ -281,6 +307,7 @@ typedef struct {
     int      n_tok;
     const void *q8;      /* 预量化的激活 [n_tok][nb] */
     int      use_neon;
+    uint32_t mask;       /* 绑核掩码（0 = 不限制） */
 } mm_job;
 
 static void mm_do_rows(mm_job *jb) {
@@ -313,7 +340,9 @@ static void mm_do_rows(mm_job *jb) {
 }
 
 static void *mm_worker(void *arg) {
-    mm_do_rows((mm_job *)arg);
+    mm_job *jb = (mm_job *)arg;
+    bind_self(jb->mask);
+    mm_do_rows(jb);
     return NULL;
 }
 
@@ -325,6 +354,8 @@ void matmul_batch(const void *w, uint32_t type, const float *x, float *y,
     const size_t row_bytes = ggml_row_size(type, n_in);
     const uint8_t *base = (const uint8_t *)w;
     int nt = matvec_nthreads();
+    const uint32_t mask = cpu_compute_mask();
+    bind_self(mask);
 
     /* STQ1_0：把每个 token 的激活量化一次，之后整批共用 */
     void *q8 = NULL;
@@ -341,7 +372,7 @@ void matmul_batch(const void *w, uint32_t type, const float *x, float *y,
 
     /* 行数少时线程开销不划算 */
     if (n_out < 128 || nt <= 1) {
-        mm_job jb = { base, row_bytes, type, x, y, n_in, n_out, 0, n_out, n_tok, q8, use_neon };
+        mm_job jb = { base, row_bytes, type, x, y, n_in, n_out, 0, n_out, n_tok, q8, use_neon, mask };
         mm_do_rows(&jb);
         free(q8);
         return;
@@ -355,7 +386,7 @@ void matmul_batch(const void *w, uint32_t type, const float *x, float *y,
         uint64_t j0 = (uint64_t)k * per;
         if (j0 >= n_out) break;
         uint64_t j1 = j0 + per; if (j1 > n_out) j1 = n_out;
-        jb[k] = (mm_job){ base, row_bytes, type, x, y, n_in, n_out, j0, j1, n_tok, q8, use_neon };
+        jb[k] = (mm_job){ base, row_bytes, type, x, y, n_in, n_out, j0, j1, n_tok, q8, use_neon, mask };
         if (pthread_create(&th[k], NULL, mm_worker, &jb[k]) != 0) {
             mm_worker(&jb[k]);
         } else started++;
