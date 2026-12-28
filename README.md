@@ -10,19 +10,20 @@
 
 一个安卓 App：**一键在手机上本地部署大模型**，并暴露一个 **OpenAI 兼容的 HTTP API**（地址 + 密钥），让任何支持 OpenAI 格式的软件（桌面客户端、脚本、其它 App、网页 UI 等）都能像调用普通 API 一样调用它。
 
-> 核心思路：手机本地跑 `llama.cpp` 推理 GGUF 模型，App 内嵌一个轻量 HTTP 服务，提供 `/v1/chat/completions` 等标准接口。
+> 核心思路：手机本地用 `hymt2` 引擎推理 GGUF 模型，App 内嵌一个轻量 HTTP 服务，提供 `/v1/chat/completions` 等标准接口。
 
 ---
 
 ## 功能
 
-- ✅ **一键本地推理**：`llama.cpp` + GGUF 量化模型，CPU 多线程 + 可选 Vulkan GPU 加速
+- ✅ **一键本地推理**：自研 `hymt2` 引擎 + GGUF 量化模型，CPU 多线程（线程数按当前允许的核数自适应）
 - ✅ **OpenAI 兼容 API**：`/v1/models`、`/v1/chat/completions`（支持流式 SSE）、`/v1/completions`
 - ✅ **API Key 鉴权**：App 生成密钥，服务端校验 `Authorization: Bearer <key>` / `X-Api-Key`
 - ✅ **前台服务**：切后台也能持续提供服务，通知栏显示状态
+- ✅ **后台全核保活**：服务运行时挂一个 1×1 透明悬浮窗（需「显示在其他应用上层」权限），避免后台被系统压到少数核心
 - ✅ **本机 / 局域网**：默认仅 `127.0.0.1`（本机其它 App 用），可一键开启局域网供其它设备访问
 - ✅ **模型管理**：HuggingFace 一键下载 GGUF，或从本地存储导入
-- ✅ **正确聊天模板**：自动识别 ChatML / Llama3 / Gemma / Phi / Mistral / Alpaca，保证回答质量
+- ✅ **正确聊天模板**：自动识别 ChatML / Llama3 / Gemma / Phi / Mistral / Alpaca / Hunyuan，保证回答质量
 
 ---
 
@@ -31,9 +32,9 @@
 ```
 app/src/main/
 ├── cpp/
-│   ├── CMakeLists.txt          # 引入 llama.cpp 子模块并编译 JNI 桥
+│   ├── CMakeLists.txt          # 编译 hymt2 引擎 + JNI 桥
 │   ├── llama_bridge.cpp        # JNI 桥：加载/分词/解码/采样
-│   └── llama.cpp/              # 需要 git submodule 拉取（见下文）
+│   └── hymt2/                  # 自研推理引擎（纯 C，零依赖）
 └── java/com/aibendi/llm/
     ├── core/
     │   ├── inference/          # LlamaBridge(JNI) / LlamaEngine(驱动) / ChatTemplate(聊天模板)
@@ -80,7 +81,7 @@ app/src/main/
 | 深度思考 | ✅ 预置 DeepSeek-R1-Distill-1.5B，API 返回 `reasoning_content`（非流式+流式），客户端可正常显示思考过程 |
 | 接入兼容性 | ✅ 支持 `Authorization: Bearer`/无前缀/`X-Api-Key` 三种鉴权；`Connection: close` 修复 keep-alive 400 错误；连续请求正常 |
 | 路径宽容化 | ✅ `/v1/...`、无前缀、重复 `/v1/v1/`、尾部斜杠均接受（修复第三方客户端 404） |
-| Vulkan GPU 加速 | ✅ 内建 Vulkan 后端（shader 预编译），UI 提供「GPU 加速」开关；模型以 `gpu=-1` 全层加速加载成功，不支持时自动回退 CPU |
+| Vulkan GPU 加速 | ❌ 暂未接入（`hymt2` 引擎当前为纯 CPU 推理，界面上的「GPU 加速」开关暂时无效） |
 | SSE 流式 | ✅ 流式响应保持 keep-alive（非流式 close），第三方客户端 EventSource 可正常流式解码（修复 `data: [DONE]` 被当 JSON 解析的问题） |
 
 > 注：`app/build.gradle.kts` 的 debug 构建含 `x86_64`（本地模拟器测试用）；**release 构建只含 `arm64-v8a`**（分享给真机用户）。
@@ -149,8 +150,8 @@ GGUF 量化模型在「体积 / 速度 / 智力」间权衡。**按手机内存�
 - 温度默认 0.8，写代码/严谨场景可降到 0.2~0.5
 
 **关于「性能」**：
-- CPU 多线程：默认 4 线程，可调；8 核手机可用 6
-- GPU 加速：在 `CMakeLists.txt` 里开启 `GGML_VULKAN=ON` 可走 Vulkan（需要对应驱动），是后续优化方向
+- CPU 多线程：默认 4 线程；实际线程数会按进程当前允许的核数封顶（前后台切换时自动跟随）
+- GPU 加速：`hymt2` 引擎暂未接入 Vulkan，当前为纯 CPU 推理，是后续优化方向
 
 ---
 
@@ -161,7 +162,7 @@ GGUF 量化模型在「体积 / 速度 / 智力」间权衡。**按手机内存�
 - ❌ 单请求串行（同一时刻只推理一个请求，并发请求会排队）
 - ⬜ 流式输出的 `stop` 序列截断是「生成后裁剪」，非实时中断（对特殊 token 型停止符无影响）
 - ⬜ 同时加载多个模型、按 `model` 字段路由
-- ⬜ Vulkan/GPU 后端开关做成界面选项
+- ⬜ Vulkan/GPU 后端（`hymt2` 引擎暂未接入）
 - ⬜ 量化/自定义参数界面
 
 ---
@@ -170,7 +171,7 @@ GGUF 量化模型在「体积 / 速度 / 智力」间权衡。**按手机内存�
 
 | 组件 | 选型 | 理由 |
 | --- | --- | --- |
-| 推理引擎 | `llama.cpp` | GGUF 生态最全、成熟稳定、社区活跃，手机 GPU/CPU 支持好 |
+| 推理引擎 | `hymt2`（自研） | 支持 Hy-MT2 的 `STQ1_0` 三值量化（官方 llama.cpp 尚未支持），纯 C 零依赖 |
 | HTTP 服务 | `NanoHTTPD` | 纯 Java 嵌入式服务器，无额外依赖，够用且轻量 |
 | 模型格式 | GGUF（Q4_K_M） | 内存占用与质量的最佳平衡点 |
 | UI | Jetpack Compose | 现代声明式 UI，开发效率高 |

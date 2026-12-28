@@ -169,6 +169,21 @@ decode 从 31.7 tok/s 掉到 0.25 tok/s）。
 且这是本机/华为 ROM 的实测结论，不是 AOSP 保证（AOSP 中 overlay 只给
 `SCHED_GROUP_DEFAULT`）。
 
+**装上新 APK、授权并重启服务后的实测**（App 不在前台，焦点在别的 App）：
+
+| 项 | 值 |
+|---|---|
+| 焦点窗口 | 其他 App（本 App 不在前台） |
+| `setSchedGroup` | **2**（改前 0） |
+| cpuset / schedtune | `/foreground` |
+| `Cpus_allowed_list` | **`0-7`**（29 个线程全部 0-7） |
+| `hasOverlayUi` | true |
+| 悬浮窗 | `(1x1) ty=APPLICATION_OVERLAY fl=NOT_FOCUSABLE NOT_TOUCHABLE LAYOUT_NO_LIMITS` |
+
+同一翻译请求（11 prompt / 6 completion）耗时从 2 核时的 9.7 s 降到 **5.7 s**，
+与全核基线一致。注意 `nThreads` 配置默认是 4 且界面没有入口，所以当前是
+4 线程跑在 8 个允许核上（`matvec_refresh_threads` 取 `min(配置, allowed)`）。
+
 **UTF-8 请求体修复**（`LlmServer.readBody`）
 
 NanoHTTPD 2.3.1 的 `parseBody()` 用 `ContentType.getEncoding()` 解码 body：
@@ -178,6 +193,10 @@ U+FFFD（不可逆）。实测同一句中文：`json.dumps`（`\uXXXX` 转义�
 
 改为直接从 `session.inputStream` 读 `content-length` 个原始字节、按 UTF-8 解码
 （等价于给 Content-Type 补 `charset=utf-8`，但不要求客户端写）。
+
+**实测（装新 APK 后）**：原始 UTF-8 body 的 `prompt_tokens` 由 17 变回 11，
+译文恢复为 `The weather is nice today.`；`你好` 由 5 变回 4。与 `\uXXXX`
+转义写法结果一致。
 
 ## 没做什么 / 未验证
 
@@ -190,14 +209,16 @@ U+FFFD（不可逆）。实测同一句中文：`json.dumps`（`\uXXXX` 转义�
 
 ### 未验证
 
-- **真机端到端**：APK 的构建、`.so` 打包、JNI 符号导出均已验证；**App 安装后能否完整加载模型并输出正确译文，尚未在修复后的版本上确认**。Chat template 与预填充批量化两项修复的正确性均由本机 CLI 对同一 GGUF 逐元素比对 logits 证明（数值完全相同），但未在 App 内端到端跑通。
+- **真机端到端**：已在真机上通过 HTTP 验证（App 安装新 APK 后，`/v1/chat/completions` 返回正确译文 `The weather is nice today.`，usage 正常；chat template、预填充批量化、Q6_K NEON、UTF-8 解码均在真机上生效）。未做的是 App **界面交互**层面的走查。engine 层数值一致性另有本机 CLI 逐元素比对 logits 为证。
 - **i8mm 路径**：kernel 已写好并可编译，但在支持 i8mm 的 CPU 上**未做过实测**。
-- **性能**：生成阶段约 0.6 s/token（单 token 步进，取决于 SoC 与散热）；prefill 速度见「6. 预填充批量化」的实测表。**未与 `llama.cpp` 在同机型做严格对比**。
+- **性能**：生成阶段全核约 0.42 s/step、2 核约 2.1 s/step（单 token 步进，取决于 SoC 与散热）；prefill 速度见「6. 预填充批量化」、lm_head/生成单步见「6b Q6_K NEON」的实测表。**未与 `llama.cpp` 在同机型做严格对比**。
 - **并发**：服务端推理为串行（单模型上下文互斥），并发请求会排队。
 
 ### 已知问题
 
 - ~~首次请求耗时偏高~~：已修复，见上文「6. 预填充批量化」。
+- App 的 `nThreads` 默认 4，界面没有可调入口；即使允许核数是 8，也只用 4 线程
+  （`matvec_refresh_threads` 取 `min(配置, allowed)`）。想吃满 8 核需把默认改成自动或加一个设置项。
 - 上游 `ChatTemplate` 的 `detectFromName()` 在模型名不含 `hy-mt` / `hunyuan` / `hymt` 时才回退到 ChatML 猜测；若用户导入其他 Hunyuan 系列模型，需确认名称匹配生效。
 
 ---
